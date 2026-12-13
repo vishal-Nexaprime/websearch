@@ -19,13 +19,20 @@ export default function Home() {
   const [error, setError] = useState("");
   const [demo, setDemo] = useState(false);
   const [history, setHistory] = useState<string[]>([]);
-  const busy = useRef(false); // blocks duplicate submissions
+  const [cooldown, setCooldown] = useState(0);
+  const busy = useRef(false); // blocks duplicate submissions while a request runs
 
   useEffect(() => {
     try {
       setHistory(JSON.parse(localStorage.getItem(HISTORY_KEY) ?? "[]"));
     } catch {}
   }, []);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const t = setTimeout(() => setCooldown((c) => c - 1), 1000);
+    return () => clearTimeout(t);
+  }, [cooldown]);
 
   function saveHistory(q: string) {
     const next = [q, ...history.filter((h) => h.toLowerCase() !== q.toLowerCase())].slice(0, 8);
@@ -42,7 +49,7 @@ export default function Home() {
     } catch {}
   }
 
-  async function runSearch(raw: string) {
+  async function runSearch(raw: string, refresh = false) {
     const q = raw.trim();
     if (busy.current) return;
     if (q.length < 2) {
@@ -50,21 +57,30 @@ export default function Home() {
       setStatus("error");
       return;
     }
+    if (cooldown > 0 && !demo) {
+      setError(`Rate limit reached. Please wait ${cooldown}s before searching again.`);
+      setStatus("error");
+      return;
+    }
+
     busy.current = true;
     setLastKeyword(q);
     setStatus("loading");
     setError("");
-    setData(null);
+    if (!refresh) setData(null);
 
     try {
       const res = await fetch("/api/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ keyword: q, demo }),
-        signal: AbortSignal.timeout(75_000),
+        body: JSON.stringify({ keyword: q, demo, refresh }),
+        signal: AbortSignal.timeout(45_000),
       });
       const json = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(json?.error ?? "Search failed.");
+      if (!res.ok) {
+        if (res.status === 429) setCooldown(Number(json?.retryAfter) || 30);
+        throw new Error(json?.error ?? "Search failed.");
+      }
       setData(json as SearchResponse);
       setStatus("success");
       if (!demo) saveHistory(q);
@@ -116,6 +132,10 @@ export default function Home() {
           onDemoChange={setDemo}
         />
 
+        {cooldown > 0 && !demo && (
+          <p className="mt-3 text-sm text-amber-700">Rate limit active. New live searches unlock in {cooldown}s. Cached results still work.</p>
+        )}
+
         {history.length > 0 && (
           <div className="mt-5 flex flex-wrap items-center gap-2">
             <span className="text-sm text-slate-500">Recent:</span>
@@ -139,9 +159,15 @@ export default function Home() {
         )}
 
         <div className="mt-10">
-          {status === "loading" && <LoadingState />}
-          {status === "error" && <ErrorState message={error} onRetry={lastKeyword ? () => runSearch(lastKeyword) : undefined} />}
-          {status === "success" && data && <SearchResults data={data} />}
+          {status === "loading" && !data && <LoadingState />}
+          {status === "error" && (
+            <ErrorState message={error} onRetry={lastKeyword ? () => runSearch(lastKeyword) : undefined} />
+          )}
+          {data && status !== "error" && (
+            <div className={status === "loading" ? "opacity-60" : ""}>
+              <SearchResults data={data} onRefresh={() => runSearch(lastKeyword, true)} busy={status === "loading"} />
+            </div>
+          )}
         </div>
       </main>
     </div>

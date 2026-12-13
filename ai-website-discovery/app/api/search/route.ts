@@ -1,48 +1,50 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { discoverResources } from "../../lib/search";
-import { evaluateResources } from "../../lib/evaluation";
-import { rankResults } from "../../lib/scoring";
+import { discoverAndRank } from "../../lib/search";
+import { getOrCompute } from "../../lib/cache";
+import { AppError } from "../../lib/guard";
 import { demoResults } from "../../lib/demo";
-
-export const maxDuration = 60;
-
+import type { SearchMeta } from "../../types/search";
 
 const Body = z.object({
   keyword: z.string().trim().min(2, "Enter at least 2 characters.").max(100, "Keyword is too long."),
   demo: z.boolean().optional(),
+  refresh: z.boolean().optional(),
 });
 
-const fail = (error: string, status: number) => NextResponse.json({ error }, { status });
+const fail = (error: string, status: number, retryAfter?: number) =>
+  NextResponse.json({ error, retryAfter }, { status });
 
 export async function POST(req: Request) {
+  const t0 = Date.now();
   const body = Body.safeParse(await req.json().catch(() => null));
   if (!body.success) return fail(body.error.issues[0]?.message ?? "Invalid request.", 400);
-  const { keyword, demo } = body.data;
+  const { keyword, demo, refresh } = body.data;
 
-  // Demo mode never touches Groq
   if (demo) {
-    await new Promise((r) => setTimeout(r, 1200));
-    return NextResponse.json({ keyword, demo: true, results: demoResults(keyword) });
+    const results = demoResults(keyword);
+    const meta: SearchMeta = { source: "demo", durationMs: Date.now() - t0, found: results.length, groqCalls: 0 };
+    return NextResponse.json({ keyword, demo: true, results, meta });
   }
 
   if (!process.env.GROQ_API_KEY) return fail("The server is missing GROQ_API_KEY.", 500);
+  if (!process.env.TAVILY_API_KEY) return fail("The server is missing TAVILY_API_KEY.", 500);
 
   try {
-    const evidence = await discoverResources(keyword);
-    if (evidence.length === 0) return NextResponse.json({ keyword, results: [] });
-
-    const scored = await evaluateResources(keyword, evidence);
-    return NextResponse.json({ keyword, results: rankResults(scored) });
+    const { payload, cached, cachedAt } = await getOrCompute(keyword, Boolean(refresh), () => discoverAndRank(keyword));
+    const meta: SearchMeta = {
+      source: cached ? "cached" : "live",
+      durationMs: Date.now() - t0,
+      found: payload.found,
+      groqCalls: cached ? 0 : payload.groqCalls,
+      tokens: cached ? undefined : payload.tokens,
+      cachedAt,
+    };
+    console.log(`[search] "${keyword}" source=${meta.source} groqCalls=${meta.groqCalls} tokens=${meta.tokens ?? "-"} ms=${meta.durationMs}`);
+    return NextResponse.json({ keyword, results: payload.results, meta });
   } catch (e: any) {
-    if (e?.message === "INVALID_AI_RESPONSE") return fail("The AI returned an unreadable response. Please retry.", 502);
-    if (e?.status === 401) return fail("The Groq API key was rejected. Check GROQ_API_KEY.", 502);
-    if (e?.status === 429) {
-      const wait = e?.headers?.["retry-after"];
-      return fail(`Rate limit reached.${wait ? ` Try again in ${wait} seconds.` : " Try again shortly."}`, 429);
-    }
-    if (e?.name?.includes("Timeout") || e?.code === "ETIMEDOUT") return fail("The search timed out. Please retry.", 504);
-    console.error("search failed:", e?.status, e?.message); // never log the key
+    if (e instanceof AppError) return fail(e.message, e.status, e.retryAfter);
+    console.error("search failed:", e?.status, e?.message); // never log keys
     return fail("Search failed. Please retry.", 502);
   }
 }

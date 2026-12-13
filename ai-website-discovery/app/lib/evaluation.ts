@@ -1,44 +1,82 @@
+import { z } from "zod";
 import { getGroq, MODEL } from "./groq";
-import { ScoreSchema, type Scored } from "./scoring";
-import type { Evidence } from "../types/search";
+import { AppError, blockFor, retryAfterSeconds } from "./guard";
+import type { RawResult } from "./search-provider";
+import type { Scored } from "./scoring";
 
-const SYSTEM = `You evaluate web resources for a search keyword. Use ONLY the evidence provided.
-Score each item 0-5 (integers or halves) on:
-- keywordRelevance: how closely title/description/headings match the keyword (5 exact+strong, 0 none)
-- semanticRelevance: whether it satisfies the intent (5 directly, 1 very weak). An actual tool beats an article that merely mentions the topic.
-- sourceReliability: official identity, recognized organization, content quality. HTTPS alone must NOT raise the score. If evidence is thin or the page was not fetched, give a LOWER score.
-- resourceTypeMatch: is it the right kind of resource (application/platform/official site/tool/docs/article/blog/repo). A real application outranks an article about it.
-Also write "description": one factual sentence under 160 characters taken from the evidence.
-Respond with JSON only: {"results":[{"url","description","keywordRelevance","semanticRelevance","sourceReliability","resourceTypeMatch"}]}
-Include every URL provided exactly as given. Do not add URLs.`;
+const n = z.number().min(0).max(5);
+const Row = z.object({ i: z.number().int().min(0), k: n, s: n, r: n, t: n, d: z.string().optional() });
 
-export async function evaluateResources(keyword: string, evidence: Evidence[]): Promise<Scored[]> {
-  const res: any = await getGroq().chat.completions.create({
+const SYSTEM = `Rate web search results for a keyword. Each input line: id|title|url|snippet.
+For every id give scores 0-5 (halves allowed):
+k = keyword relevance; s = semantic relevance (satisfies the search intent; a real tool/app beats an article that only mentions the topic);
+r = source reliability (official/recognized = high; judge from domain and snippet; unsure = 2 or lower; HTTPS alone adds nothing);
+t = resource type match (application/platform > docs > article/blog).
+d = factual description from the snippet, max 110 characters.
+Reply with JSON only: {"r":[{"i":0,"k":0,"s":0,"r":0,"t":0,"d":""}]} with one entry per id. Do not repeat titles or URLs.`;
+
+export async function evaluateBatch(keyword: string, items: RawResult[]) {
+  const lines = items
+    .map((x, i) => `${i}|${x.title.slice(0, 80)}|${x.url}|${x.snippet.slice(0, 200)}`)
+    .join("\n");
+
+  const params: any = {
     model: MODEL,
     temperature: 0.1,
-    max_completion_tokens: 4096,
-    response_format: { type: "json_object" },
+    max_completion_tokens: 2000,
+    response_format: { type: "json_object" }, // allowed: no browser_search tool in this call
     messages: [
       { role: "system", content: SYSTEM },
-      { role: "user", content: JSON.stringify({ keyword, evidence }) },
+      { role: "user", content: `Keyword: ${keyword}\n${lines}` },
     ],
-  } as any);
+  };
+  if (MODEL.includes("gpt-oss")) params.reasoning_effort = "low";
+
+  let res: any;
+  try {
+    res = await getGroq().chat.completions.create(params); // the ONLY Groq request per search
+  } catch (e: any) {
+    if (e?.status === 429) {
+      const s = retryAfterSeconds(e);
+      blockFor("groq", s);
+      throw new AppError("RATE_LIMITED", 429, `Groq limit reached. Try again in ${s} seconds.`, s);
+    }
+    if (e?.status === 401) throw new AppError("BAD_GROQ_KEY", 502, "The Groq API key was rejected. Check GROQ_API_KEY.");
+    if (e?.name?.includes("Timeout")) throw new AppError("TIMEOUT", 504, "Groq took too long to respond. Please retry.");
+    throw e;
+  }
+
+  const usage = res.usage ?? {};
+  console.log(`[groq] prompt=${usage.prompt_tokens} completion=${usage.completion_tokens} total=${usage.total_tokens}`);
 
   const raw: string = res.choices?.[0]?.message?.content ?? "";
   let parsed: any;
   try {
-    parsed = JSON.parse(raw.replace(/^```json|```$/g, "").trim());
+    const start = raw.indexOf("{");
+    const end = raw.lastIndexOf("}");
+    parsed = JSON.parse(raw.slice(start, end + 1));
   } catch {
-    throw new Error("INVALID_AI_RESPONSE");
+    throw new AppError("INVALID_AI_RESPONSE", 502, "The AI returned an unreadable response. Please retry.");
   }
 
-  const allowed = new Map(evidence.map((e) => [e.url, e]));
-  const valid: Scored[] = [];
-  for (const item of Array.isArray(parsed?.results) ? parsed.results : []) {
-    const r = ScoreSchema.safeParse(item);
-    // Drop invalid scores and any URL we did not verify ourselves
-    if (r.success && allowed.has(r.data.url)) valid.push(r.data);
+  const seen = new Set<number>();
+  const scored: Scored[] = [];
+  for (const row of Array.isArray(parsed?.r) ? parsed.r : []) {
+    const p = Row.safeParse(row);
+    if (!p.success || seen.has(p.data.i)) continue;
+    const item = items[p.data.i];
+    if (!item) continue; // ignore ids that were never sent
+    seen.add(p.data.i);
+    scored.push({
+      url: item.url, // always our own URL, never the model's
+      description: (p.data.d?.trim() || item.snippet.slice(0, 140) || item.title || "Website").slice(0, 200),
+      keywordRelevance: p.data.k,
+      semanticRelevance: p.data.s,
+      sourceReliability: p.data.r,
+      resourceTypeMatch: p.data.t,
+    });
   }
-  if (valid.length === 0) throw new Error("INVALID_AI_RESPONSE");
-  return valid;
+  if (scored.length === 0) throw new AppError("INVALID_AI_RESPONSE", 502, "The AI returned an unreadable response. Please retry.");
+
+  return { scored, tokens: usage.total_tokens as number | undefined };
 }

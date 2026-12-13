@@ -22,8 +22,8 @@ export function finalScore(s: Scored): number {
   return Math.round(total * 100) / 100;
 }
 
-// Sorts by score, breaks ties consistently, then strips all scores.
 export function rankResults(items: Scored[]): PublicResult[] {
+  const showScore = process.env.SHOW_SCORES === "true";
   return items
     .map((i) => ({ ...i, score: finalScore(i) }))
     .sort(
@@ -33,5 +33,10 @@ export function rankResults(items: Scored[]): PublicResult[] {
         b.sourceReliability - a.sourceReliability ||
         a.url.localeCompare(b.url)
     )
-    .map((i, idx) => ({ rank: idx + 1, url: i.url, description: i.description }));
+    .map((i, idx) => ({
+      rank: idx + 1,
+      url: i.url,
+      description: i.description,
+      ...(showScore ? { score: i.score } : {}),
+    }));
 }
