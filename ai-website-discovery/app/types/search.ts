@@ -1,17 +1,31 @@
+export type ResultType =
+  | "Documentation"
+  | "Article"
+  | "Encyclopedia"
+  | "Research"
+  | "PDF"
+  | "Code"
+  | "LinkedIn"
+  | "Video"
+  | "Discussion"
+  | "Package"
+  | "Website";
+
 export interface PublicResult {
-  rank: number;
+  rank: number; // single overall rank
   url: string;
   description: string;
+  type: string;
   score?: number; // only present when SHOW_SCORES=true
 }
 
 export interface SearchMeta {
   source: "live" | "cached" | "demo";
   durationMs: number;
-  found: number; // results returned by the search provider
-  groqCalls: number; // Groq requests made for this response
-  tokens?: number; // Groq total tokens (live only)
-  cachedAt?: number; // epoch ms, cached only
+  found: number;
+  groqCalls: number;
+  tokens?: number;
+  cachedAt?: number;
 }
 
 export interface SearchResponse {

@@ -7,24 +7,35 @@ import type { Scored } from "./scoring";
 const n = z.number().min(0).max(5);
 const Row = z.object({ i: z.number().int().min(0), k: n, s: n, r: n, t: n, d: z.string().optional() });
 
-const SYSTEM = `Rate web search results for a keyword. Each input line: id|title|url|snippet.
-For every id give scores 0-5 (halves allowed):
-k = keyword relevance; s = semantic relevance (satisfies the search intent; a real tool/app beats an article that only mentions the topic);
-r = source reliability (official/recognized = high; judge from domain and snippet; unsure = 2 or lower; HTTPS alone adds nothing);
-t = resource type match (application/platform > docs > article/blog).
+const SYSTEM = `You rank web search results for a keyword the way a search engine would, by usefulness to the searcher. Input lines: id|type|title|site/path|snippet.
+First infer what a person searching this keyword wants: to learn the topic, to find tools or products, or both. Judge every result against that same intent, whatever its source.
+Score each result 0-5 (halves allowed):
+k = keyword relevance (title and snippet match the keyword)
+s = information value: does the page actually inform or deliver what the searcher needs; in-depth, specific and accurate beats thin, promotional, listicle-spam or off-topic
+r = source reliability: official, established or expert sources are high; unknown or content-farm sources are lower; unsure = 2 or lower; HTTPS adds nothing
+t = resource type fit for the inferred intent: if the searcher wants to learn, docs, tutorials, guides, encyclopedia and papers score highest and plain tool pages lower; if they want tools, real applications and platforms score highest and articles lower; if both, both kinds can score high
 d = factual description from the snippet, max 110 characters.
 Reply with JSON only: {"r":[{"i":0,"k":0,"s":0,"r":0,"t":0,"d":""}]} with one entry per id. Do not repeat titles or URLs.`;
 
+const short = (u: string) => {
+  try {
+    const x = new URL(u);
+    return (x.hostname.replace(/^www\./, "") + x.pathname).slice(0, 60);
+  } catch {
+    return u.slice(0, 60);
+  }
+};
+
 export async function evaluateBatch(keyword: string, items: RawResult[]) {
   const lines = items
-    .map((x, i) => `${i}|${x.title.slice(0, 80)}|${x.url}|${x.snippet.slice(0, 200)}`)
+    .map((x, i) => `${i}|${x.type}|${x.title.slice(0, 70)}|${short(x.url)}|${x.snippet.slice(0, 150)}`)
     .join("\n");
 
   const params: any = {
     model: MODEL,
     temperature: 0.1,
-    max_completion_tokens: 2000,
-    response_format: { type: "json_object" }, // allowed: no browser_search tool in this call
+    max_completion_tokens: 2500,
+    response_format: { type: "json_object" },
     messages: [
       { role: "system", content: SYSTEM },
       { role: "user", content: `Keyword: ${keyword}\n${lines}` },
@@ -47,14 +58,12 @@ export async function evaluateBatch(keyword: string, items: RawResult[]) {
   }
 
   const usage = res.usage ?? {};
-  console.log(`[groq] prompt=${usage.prompt_tokens} completion=${usage.completion_tokens} total=${usage.total_tokens}`);
+  console.log(`[groq] items=${items.length} prompt=${usage.prompt_tokens} completion=${usage.completion_tokens} total=${usage.total_tokens}`);
 
   const raw: string = res.choices?.[0]?.message?.content ?? "";
   let parsed: any;
   try {
-    const start = raw.indexOf("{");
-    const end = raw.lastIndexOf("}");
-    parsed = JSON.parse(raw.slice(start, end + 1));
+    parsed = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
   } catch {
     throw new AppError("INVALID_AI_RESPONSE", 502, "The AI returned an unreadable response. Please retry.");
   }
@@ -65,10 +74,12 @@ export async function evaluateBatch(keyword: string, items: RawResult[]) {
     const p = Row.safeParse(row);
     if (!p.success || seen.has(p.data.i)) continue;
     const item = items[p.data.i];
-    if (!item) continue; // ignore ids that were never sent
+    if (!item) continue;
     seen.add(p.data.i);
     scored.push({
       url: item.url, // always our own URL, never the model's
+      type: item.type,
+      order: item.order,
       description: (p.data.d?.trim() || item.snippet.slice(0, 140) || item.title || "Website").slice(0, 200),
       keywordRelevance: p.data.k,
       semanticRelevance: p.data.s,
